@@ -177,10 +177,14 @@ def cookie_checkin(host: str) -> bool:
     import requests
 
     pairs = []
-    for part in COOKIE.split(";"):
-        name, _, value = part.strip().partition("=")
-        if name:
-            pairs.append((name.strip(), value.strip()))
+    if "=" not in COOKIE:
+        # 只粘了值也行，默认当 PHPSESSID
+        pairs.append(("PHPSESSID", COOKIE))
+    else:
+        for part in COOKIE.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name:
+                pairs.append((name.strip(), value.strip()))
 
     s = requests.Session()
     s.headers.update(
