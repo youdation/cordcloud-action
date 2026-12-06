@@ -27,7 +27,7 @@ import time
 
 from patchright.sync_api import sync_playwright
 
-HOSTS = ["cordc.net", "cordcloud.us", "cordcloud.one", "cordcloud.biz"]
+HOSTS = ["www.cordc.net", "cordc.net", "cordcloud.us", "cordcloud.one", "cordcloud.biz"]
 EMAIL = os.environ.get("CC_EMAIL", "").strip()
 PASSWD = os.environ.get("CC_PASSWD", "").strip()
 SECRET = os.environ.get("CC_SECRET", "").strip().replace(" ", "")
@@ -176,6 +176,12 @@ def cookie_checkin(host: str) -> bool:
     """直接用浏览器里的会话 Cookie 签到，跳过登录和人机验证。"""
     import requests
 
+    pairs = []
+    for part in COOKIE.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name:
+            pairs.append((name.strip(), value.strip()))
+
     s = requests.Session()
     s.headers.update(
         {
@@ -187,14 +193,16 @@ def cookie_checkin(host: str) -> bool:
             "X-Requested-With": "XMLHttpRequest",
         }
     )
-    for part in COOKIE.split(";"):
-        name, _, value = part.strip().partition("=")
-        if name:
-            s.cookies.set(name.strip(), value.strip())
+    for name, value in pairs:
+        s.cookies.set(name, value)
+
+    log(f"Cookie 项：{[name for name, _ in pairs]}")
+    log(f"PHPSESSID 长度：{len(dict(pairs).get('PHPSESSID', ''))}")
 
     page = s.get(f"https://{host}/user", timeout=20)
+    log(f"GET /user -> HTTP {page.status_code}  {page.url}")
     if "/auth/login" in page.url or 'id="login-form"' in page.text:
-        log(f"{host}：Cookie 已失效，被重定向到登录页")
+        log(f"{host}：登录态无效（被重定向到登录页）")
         return False
 
     resp = s.post(f"https://{host}/user/checkin", timeout=30, headers={"Referer": f"https://{host}/user"})
