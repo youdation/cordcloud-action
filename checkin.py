@@ -1,15 +1,20 @@
-"""CordCloud 自动签到（Patchright + 真实 Chrome）
+"""CordCloud 自动签到
 
-背景：CordCloud 登录接口现在是  csrf_token + 人机验证(cap) + device_fingerprint。
-- 纯 requests 会返回 "CSRF Token 验证失败"
-- 普通 Playwright（含 headless）会被人机验证服务识别为自动化，
-  /redeem 返回 403，日志里能看到 "Instrumentation blocked (automated_browser)"
-- 实测可用组合：patchright + channel="chrome" + headless=False
-  （Linux 上用 xvfb-run 提供虚拟屏幕）
+两种模式：
+1) Cookie 模式（CC_COOKIE）：直接拿浏览器里的 PHPSESSID 发 /user/checkin，
+   完全跳过登录和验证码，最省事。会话过期后重新贴一次即可。
+2) 浏览器模式（CC_EMAIL + CC_PASSWD）：patchright + 真实 Chrome 有头登录。
+   背景：登录接口要 csrf_token + 人机验证(cap) + device_fingerprint
+   - 纯 requests 会返回 "CSRF Token 验证失败"
+   - 普通 Playwright（含 headless）会被人机验证服务识别为自动化，
+     /redeem 返回 403 "Instrumentation blocked (automated_browser)"
+   - 新设备还会触发邮箱验证码二次验证（站点强制，账号里没有开关）
 
 环境变量：
+  CC_COOKIE  可选，形如 PHPSESSID=xxxx
   CC_EMAIL   邮箱
   CC_PASSWD  密码
+  CC_SECRET  可选，验证器 TOTP 密钥（accounts 用 ga 时）
   CC_HOST    可选，默认依次尝试下面 HOSTS 里的域名
 """
 
@@ -26,6 +31,7 @@ HOSTS = ["cordc.net", "cordcloud.us", "cordcloud.one", "cordcloud.biz"]
 EMAIL = os.environ.get("CC_EMAIL", "").strip()
 PASSWD = os.environ.get("CC_PASSWD", "").strip()
 SECRET = os.environ.get("CC_SECRET", "").strip().replace(" ", "")
+COOKIE = os.environ.get("CC_COOKIE", "").strip()
 HOST_ENV = (os.environ.get("CC_HOST") or "").strip().strip("/")
 
 
@@ -156,15 +162,59 @@ def checkin(page, host: str) -> None:
         raise RuntimeError(f"签到失败：{msg}")
 
     page.wait_for_timeout(1500)
-    html = page.content()
+    print_traffic(page.content())
+
+
+def print_traffic(html: str) -> None:
     for label in ("今日已用", "过去已用", "剩余流量"):
         m = re.search(label + r"</span>.*?<code[^>]*>(.*?)</code>", html, re.S)
         if m:
             log(f"{label}：{m.group(1).strip()}")
 
 
+def cookie_checkin(host: str) -> bool:
+    """直接用浏览器里的会话 Cookie 签到，跳过登录和人机验证。"""
+    import requests
+
+    s = requests.Session()
+    s.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+    )
+    for part in COOKIE.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name:
+            s.cookies.set(name.strip(), value.strip())
+
+    page = s.get(f"https://{host}/user", timeout=20)
+    if "/auth/login" in page.url or 'id="login-form"' in page.text:
+        log(f"{host}：Cookie 已失效，被重定向到登录页")
+        return False
+
+    resp = s.post(f"https://{host}/user/checkin", timeout=30, headers={"Referer": f"https://{host}/user"})
+    body = resp.text
+    log(f"签到返回：{body[:300]}")
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise RuntimeError("Cookie 模式下签到接口没有返回 JSON")
+    msg = str(data.get("msg", ""))
+    if data.get("ret") != 1 and "已经签到" not in msg and "已签到" not in msg:
+        raise RuntimeError(f"签到失败：{msg}")
+    print_traffic(s.get(f"https://{host}/user", timeout=20).text)
+    return True
+
+
 def run(host: str) -> bool:
     log(f"=== 使用域名 {host} ===")
+    if COOKIE:
+        return cookie_checkin(host)
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             user_data_dir=tempfile.mkdtemp(prefix="cc-profile-"),
@@ -189,8 +239,8 @@ def run(host: str) -> bool:
 
 
 def main() -> int:
-    if not EMAIL or not PASSWD:
-        log("缺少 CC_EMAIL / CC_PASSWD")
+    if not COOKIE and (not EMAIL or not PASSWD):
+        log("缺少 CC_COOKIE，或 CC_EMAIL + CC_PASSWD")
         return 1
     hosts = [HOST_ENV] if HOST_ENV else HOSTS
     errors = []
