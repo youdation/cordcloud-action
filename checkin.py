@@ -85,18 +85,93 @@ def login(page, host: str) -> dict:
         raise RuntimeError(f"登录接口没有返回 JSON（HTTP {resp.status}）")
 
 
+def fetch_email_code(timeout: int = 240, max_age_seconds: int = 600) -> str:
+    """从邮箱里捞 CordCloud 的 6 位验证码。"""
+    import email
+    import imaplib
+    from email.header import decode_header
+    from email.utils import parsedate_to_datetime
+
+    host = os.environ.get("CC_IMAP_HOST", "imap.qq.com").strip() or "imap.qq.com"
+    user = os.environ.get("CC_IMAP_USER", "").strip()
+    password = os.environ.get("CC_IMAP_AUTH", "").strip()
+    if not user or not password:
+        raise RuntimeError("需要 CC_IMAP_USER / CC_IMAP_AUTH 才能自动读取邮箱验证码")
+
+    def decode(value) -> str:
+        if not value:
+            return ""
+        parts = decode_header(value)
+        out = []
+        for text, enc in parts:
+            if isinstance(text, bytes):
+                out.append(text.decode(enc or "utf-8", "replace"))
+            else:
+                out.append(text)
+        return "".join(out)
+
+    deadline = time.time() + timeout
+    seen = set()
+    while time.time() < deadline:
+        try:
+            box = imaplib.IMAP4_SSL(host, 993, timeout=30)
+            box.login(user, password)
+            try:
+                box.xatom("ID", '("name" "cc-checkin" "version" "1.0")')
+            except Exception:  # noqa: BLE001
+                pass
+            box.select("INBOX", readonly=True)
+            _, data = box.search(None, "ALL")
+            ids = data[0].split()[-20:]
+            for num in reversed(ids):
+                if num in seen:
+                    continue
+                seen.add(num)
+                _, msg_data = box.fetch(num, "(RFC822)")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                raw = msg_data[0][1]
+                mail = email.message_from_bytes(raw)
+                when = mail.get("Date")
+                if when:
+                    try:
+                        age = time.time() - parsedate_to_datetime(when).timestamp()
+                        if age > max_age_seconds:
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                subject = decode(mail.get("Subject"))
+                sender = decode(mail.get("From"))
+                text = ""
+                for part in mail.walk():
+                    if part.get_content_type() in ("text/plain", "text/html"):
+                        payload = part.get_payload(decode=True) or b""
+                        charset = part.get_content_charset() or "utf-8"
+                        text += payload.decode(charset, "replace")
+                haystack = f"{subject}\n{sender}\n{text}"
+                if "cordcloud" not in haystack.lower() and "cordc" not in haystack.lower():
+                    continue
+                codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", text)
+                if not codes:
+                    continue
+                log(f"收到邮件：{subject[:40]} / {sender[:40]}")
+                box.logout()
+                return codes[0]
+            box.logout()
+        except Exception as e:  # noqa: BLE001
+            log(f"IMAP 读取失败（稍后重试）：{e}")
+        time.sleep(5)
+    raise RuntimeError("等邮件验证码超时")
+
+
 def device_2fa(page, host: str, result: dict) -> dict:
-    """登录返回 ret=2 时，用验证器 TOTP 过设备二次验证。"""
+    """登录返回 ret=2 时过设备二次验证：优先 TOTP，其次邮箱验证码。"""
     methods = result.get("methods") or {}
     supported = [k for k, v in methods.items() if v]
     log(f"需要设备二次验证，可用方式：{supported or '未知'}")
-    if not SECRET:
-        hint = "CC_SECRET（验证器 TOTP 密钥）"
-        raise RuntimeError(f"账号开启了二次验证，需要设置 {hint}")
-    if methods and not methods.get("ga"):
-        raise RuntimeError("账号没有开启验证器(ga)二次验证，只能用邮箱验证码，无法无人值守")
 
-    import pyotp
+    use_totp = bool(SECRET) and (not methods or methods.get("ga"))
+    use_email = not use_totp and (not methods or methods.get("email"))
 
     token = str(result.get("token") or "").strip()
     url = str(result.get("redirect") or "").strip() or f"/auth/login/2fa?token={token}"
@@ -106,13 +181,37 @@ def device_2fa(page, host: str, result: dict) -> dict:
     page.goto(url, wait_until="domcontentloaded", timeout=90_000)
     if "验证会话已过期或无效" in page.content():
         raise RuntimeError("二次验证会话已过期")
+    try:
+        snippet = page.inner_text("body")[:120].replace("\n", " ")
+    except Exception:  # noqa: BLE001
+        snippet = ""
+    log(f"二次验证页：{page.title()} / {snippet}")
+
+    if use_totp:
+        import pyotp
+
+        code, method = pyotp.TOTP(SECRET).now(), "ga"
+    elif use_email:
+        # 页面上可能有「获取验证码」按钮，先点一下确保邮件发出
+        for label in ("获取验证码", "发送验证码"):
+            try:
+                btn = page.get_by_text(label, exact=False).first
+                if btn.count():
+                    btn.click(timeout=5_000)
+                    log(f"已点击「{label}」")
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+        code, method = fetch_email_code(), "email"
+    else:
+        raise RuntimeError(f"不支持的二次验证方式：{supported}")
 
     body = page.evaluate(
-        """async ({code}) => {
+        """async ({code, method}) => {
             const data = new URLSearchParams();
             document.querySelectorAll('input[name]').forEach(i => data.set(i.name, i.value));
             data.set('code', code);
-            data.set('method', 'ga');
+            data.set('method', method);
             data.set('trust_device', '1');
             const r = await fetch('/auth/login/2fa/verify', {
                 method: 'POST',
@@ -125,7 +224,7 @@ def device_2fa(page, host: str, result: dict) -> dict:
             });
             return await r.text();
         }""",
-        {"code": pyotp.TOTP(SECRET).now()},
+        {"code": code, "method": method},
     )
     try:
         data = json.loads(body)

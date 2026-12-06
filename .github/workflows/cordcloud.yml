@@ -25,9 +25,10 @@ jobs:
 
       - name: Check in
         env:
-          CC_COOKIE: ${{ secrets.CC_COOKIE }}
           CC_EMAIL: ${{ secrets.CC_EMAIL }}
           CC_PASSWD: ${{ secrets.CC_PASSWD }}
           CC_SECRET: ${{ secrets.CC_SECRET }}
+          CC_IMAP_USER: ${{ secrets.CC_IMAP_USER }}
+          CC_IMAP_AUTH: ${{ secrets.CC_IMAP_AUTH }}
           CC_HOST: ${{ vars.CC_HOST }}
         run: xvfb-run -a python checkin.py
