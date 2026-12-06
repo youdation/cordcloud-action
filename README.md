@@ -57,29 +57,51 @@ GitHub Actions 每次都是全新设备 + 新 IP，所以纯密码登录这条�
 
 ## 解决：用 Cookie 模式（推荐）
 
-会话 Cookie 复用后完全跳过登录和验证码，每天只发一个 `/user/checkin`。
+完全跳过登录、人机验证和邮箱验证码，每天只发一个 `/user/checkin`。
 
-1. 浏览器登录 CordCloud 后按 F12 → Console，输入：
+需要的是整组 Cookie（站点用「记住我」维持登录）：
 
-   ```js
-   document.cookie
-   ```
+| Cookie | 作用 |
+| --- | --- |
+| `_ccid` | 设备 ID |
+| `uid` / `email` | 账号 |
+| `key` | 持久登录凭证（关键） |
+| `expire_in` | 过期时间 |
+| `ip` | 站点记录的 IP 指纹 |
+| `PHPSESSID` | 会话 |
 
-2. 复制其中 `PHPSESSID=...` 这一段（`PHPSESSID` 不是 HttpOnly，能直接看到）
+### 取法
 
-3. 仓库 Settings → Secrets and variables → Actions → New repository secret：
+F12 → **Application**（应用）→ Storage → Cookies → `https://www.cordc.net`，
+把这几行逐个拼成 `名字=值`，用 `; ` 连接：
 
-   | Name | Value |
-   | --- | --- |
-   | `CC_COOKIE` | `PHPSESSID=你复制的值` |
+```
+_ccid=...; email=...; expire_in=...; ip=...; key=...; PHPSESSID=...; uid=...
+```
 
-4. Actions → `CordCloud` → `Run workflow`。
+（`document.cookie` 也能看到大部分，但被标成 HttpOnly 的不会显示，直接从表格抄最稳。）
 
-会话在站点的「会话管理」里能存活很久（实测一个月前的会话还在活跃），而且每天签到会刷新
-"最后活跃"，理论上能一直用下去；哪天日志出现 `Cookie 已失效`，重新贴一次即可。
+然后 Settings → Secrets and variables → Actions → New repository secret：
 
-`CC_EMAIL` / `CC_PASSWD` 可以留着（Cookie 失效时脚本会退回到浏览器登录，但会撞上邮箱验证），
-也可以删掉。
+| Name | Value |
+| --- | --- |
+| `CC_COOKIE` | 上面那整串 |
+
+Actions → `CordCloud` → `Run workflow`。
+
+### 为什么不用 requests
+
+实测同一个 Cookie 用 Python `requests` 请求 `/user` 会被 302 到登录页，换成真实 Chrome
+注入同一组 Cookie 就正常（站点在 Cloudflare 后面，对非浏览器请求另有一套校验）。
+所以 Cookie 模式同样要用 patchright + Chrome + `xvfb-run`。
+
+### 能撑多久
+
+「会话管理」里的会话能存活很久（实测一个月前的会话仍活跃），每天签到还会刷新"最后活跃"。
+哪天日志出现 `Cookie 无效，被重定向到登录页`，重新贴一次即可。
+
+> `key` 等同于登录凭证，泄露了就等于别人能登你的号。贴之前先把聊天记录里的清掉，
+> 介意的话改一次密码（会重置 `key`）。
 
 ## 备选：浏览器登录模式
 

@@ -167,18 +167,21 @@ def checkin(page, host: str) -> None:
 
 def print_traffic(html: str) -> None:
     for label in ("今日已用", "过去已用", "剩余流量"):
-        m = re.search(label + r"</span>.*?<code[^>]*>(.*?)</code>", html, re.S)
+        m = re.search(
+            label + r'</span>\s*<span class="user-badge[^"]*"[^>]*>(.*?)</span>', html, re.S
+        )
         if m:
             log(f"{label}：{m.group(1).strip()}")
 
 
 def cookie_checkin(host: str) -> bool:
-    """直接用浏览器里的会话 Cookie 签到，跳过登录和人机验证。"""
-    import requests
+    """把浏览器里的 Cookies 注入真实 Chrome，再发签到请求。
 
+    注意：不要用 requests 直接发 —— 实测同样的 Cookie 用 requests 会被 302 到
+    登录页（Cloudflare 后面的站点对非浏览器请求有额外校验），换成真实浏览器就正常。
+    """
     pairs = []
     if "=" not in COOKIE:
-        # 只粘了值也行，默认当 PHPSESSID
         pairs.append(("PHPSESSID", COOKIE))
     else:
         for part in COOKIE.split(";"):
@@ -186,47 +189,30 @@ def cookie_checkin(host: str) -> bool:
             if name:
                 pairs.append((name.strip(), value.strip()))
 
-    s = requests.Session()
-    s.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-    )
-    for name, value in pairs:
-        s.cookies.set(name, value)
-
     log(f"Cookie 项：{[name for name, _ in pairs]}")
     log(f"PHPSESSID 长度：{len(dict(pairs).get('PHPSESSID', ''))}")
 
-    page = s.get(f"https://{host}/user", timeout=20)
-    try:
-        set_cookies = [c.split("=")[0] for c in page.raw.headers.getlist("Set-Cookie")]
-    except Exception:  # noqa: BLE001
-        set_cookies = []
-    log(f"GET /user -> HTTP {page.status_code}  {page.url}")
-    if set_cookies:
-        log(f"服务端下发的 Set-Cookie：{set_cookies}")
-    if "/auth/login" in page.url or 'id="login-form"' in page.text:
-        log(f"{host}：登录态无效（被重定向到登录页）")
-        return False
-
-    resp = s.post(f"https://{host}/user/checkin", timeout=30, headers={"Referer": f"https://{host}/user"})
-    body = resp.text
-    log(f"签到返回：{body[:300]}")
-    try:
-        data = json.loads(body)
-    except json.JSONDecodeError:
-        raise RuntimeError("Cookie 模式下签到接口没有返回 JSON")
-    msg = str(data.get("msg", ""))
-    if data.get("ret") != 1 and "已经签到" not in msg and "已签到" not in msg:
-        raise RuntimeError(f"签到失败：{msg}")
-    print_traffic(s.get(f"https://{host}/user", timeout=20).text)
-    return True
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=tempfile.mkdtemp(prefix="cc-cookie-"),
+            channel="chrome",
+            headless=False,   # 同登录：headless 会被 Cloudflare / cap 拦
+            no_viewport=True,
+        )
+        try:
+            ctx.add_cookies(
+                [{"name": n, "value": v, "domain": host, "path": "/"} for n, v in pairs]
+                + [{"name": n, "value": v, "domain": "." + host.split(".", 1)[-1], "path": "/"} for n, v in pairs]
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(f"https://{host}/user", wait_until="domcontentloaded", timeout=90_000)
+            if "/auth/login" in page.url:
+                log(f"{host}：Cookie 无效，被重定向到登录页")
+                return False
+            checkin(page, host)
+            return True
+        finally:
+            ctx.close()
 
 
 def run(host: str) -> bool:
