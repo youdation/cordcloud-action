@@ -204,7 +204,13 @@ def cookie_checkin(host: str) -> bool:
     log(f"PHPSESSID 长度：{len(dict(pairs).get('PHPSESSID', ''))}")
 
     page = s.get(f"https://{host}/user", timeout=20)
+    try:
+        set_cookies = [c.split("=")[0] for c in page.raw.headers.getlist("Set-Cookie")]
+    except Exception:  # noqa: BLE001
+        set_cookies = []
     log(f"GET /user -> HTTP {page.status_code}  {page.url}")
+    if set_cookies:
+        log(f"服务端下发的 Set-Cookie：{set_cookies}")
     if "/auth/login" in page.url or 'id="login-form"' in page.text:
         log(f"{host}：登录态无效（被重定向到登录页）")
         return False
