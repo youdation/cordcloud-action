@@ -314,6 +314,14 @@ def cookie_checkin(host: str) -> bool:
             ctx.close()
 
 
+class FatalError(RuntimeError):
+    """换域名也没用的错误（密码错、账号被锁），直接停止，避免把账号锁死。"""
+
+
+def is_credential_error(msg: str) -> bool:
+    return any(k in str(msg) for k in ("密码", "邮箱", "锁定", "次数过多"))
+
+
 def run(host: str) -> bool:
     log(f"=== 使用域名 {host} ===")
     if COOKIE:
@@ -329,6 +337,9 @@ def run(host: str) -> bool:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             data = login(page, host)
             log(f"登录结果：{data.get('msg')}")
+            if data.get("ret") != 1 and is_credential_error(data.get("msg", "")):
+                # 密码错 / 被锁：再试其它域名只会增加失败次数，直接放弃
+                raise FatalError(str(data.get("msg")))
             if data.get("ret") == 2 and data.get("need_device_2fa"):
                 data = device_2fa(page, host, data)
                 if data.get("ret") != 1:
@@ -351,6 +362,9 @@ def main() -> int:
         try:
             if run(host):
                 return 0
+        except FatalError as e:
+            log(f"停止：{e}（请检查 CC_EMAIL / CC_PASSWD，账号可能已临时锁定）")
+            return 1
         except Exception as e:  # noqa: BLE001
             log(f"域名 {host} 失败：{e}")
             errors.append(f"{host}: {e}")
