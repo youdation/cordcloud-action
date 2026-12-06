@@ -2,16 +2,30 @@ name: CordCloud
 
 on:
   schedule:
-    - cron: "0 0 * * *"   # 每天 UTC 0点（北京时间早上8点）
-  workflow_dispatch:      # 允许手动触发
+    # 每天 UTC 00:17（北京时间 08:17）。避免整点，GitHub 定时任务常延迟几分钟到半小时。
+    - cron: "17 0 * * *"
+  workflow_dispatch: # 手动触发，方便先测一次
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: yanglbme/cordcloud-action@main
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
-          email: ${{ secrets.CC_EMAIL }}
-          passwd: ${{ secrets.CC_PASSWD }}
-          # 如果你开了两步验证，再取消下面这行的注释
-          # secret: ${{ secrets.CC_SECRET }}
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          python -m pip install --no-cache-dir patchright
+          command -v google-chrome || echo "WARN: google-chrome not found"
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+
+      - name: Check in
+        env:
+          CC_EMAIL: ${{ secrets.CC_EMAIL }}
+          CC_PASSWD: ${{ secrets.CC_PASSWD }}
+          CC_HOST: ${{ vars.CC_HOST }}
+        run: xvfb-run -a python checkin.py

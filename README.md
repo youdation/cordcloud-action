@@ -1,121 +1,88 @@
-# CordCloud Action
+# CordCloud 自动签到（Patchright + 真实 Chrome）
 
-<a href="./LICENSE"><img src="https://img.shields.io/github/license/yanglbme/cordcloud-action?color=42b883&style=flat-square" alt="license"></a> <a href="../../releases"><img src="https://img.shields.io/github/v/release/yanglbme/cordcloud-action?color=42b883&style=flat-square" alt="release"></a>
+## 为什么 `yanglbme/cordcloud-action` 跑不起来
 
-CordCloud 帐号自动续命。可配置 workflow 的触发条件为 `schedule`，实现每日自动签到，领取流量续命。
+CordCloud 的登录接口现在要求：
 
-欢迎 Star ⭐ 关注[本项目](https://github.com/yanglbme/cordcloud-action)，若有体验上的问题，欢迎提交 issues 反馈给我。你也可以将本项目 Fork
-到你的个人帐号下，进行自定义扩展。
+| 字段 | 来源 |
+| --- | --- |
+| `csrf_token` | 登录页 HTML 里的隐藏字段，和 `PHPSESSID` 绑定 |
+| `cap_token` | 人机验证（Cap，hashwx PoW）算出来的令牌 |
+| `device_fingerprint` | 页面 JS 生成的设备指纹 |
 
-## 入参
+老的 Action 只发了 `email` / `passwd` / `code`，实测返回：
 
-| 参数     | 描述                   | 是否必传 | 默认值                                                   | 示例                      |
-| -------- | ---------------------- | -------- | -------------------------------------------------------- | ------------------------- |
-| `email`  | CordCloud 邮箱         | 是       |                                                          | \${{ secrets.CC_EMAIL }}  |
-| `passwd` | CordCloud 密码         | 是       |                                                          | \${{ secrets.CC_PASSWD }} |
-| `secret` | CordCloud 两步验证密钥 | 否       |                                                          | \${{ secrets.CC_SECRET }} |
-| `host`   | CordCloud 站点         | 否       | cordcloud.us,cordcloud.one,<br>cordcloud.biz,c-cloud.xyz |                           |
-
-注：
-
-- `host` 支持以英文逗号分隔传入多个站点，CordCloud Action 会依次尝试每个站点，成功即停止。若是遇到帐号或密码错误，则不会继续尝试剩余站点。
-- 如果你设置了两步验证，需要将两步验证的密钥传入，否则无法正常签到。
-
-![](./images/login.png)
-
-![](./images/2step_secret.png)
-
-## 完整示例
-
-### 1. 创建 workflow
-
-在你的任意一个 GitHub 仓库 `.github/workflows/` 文件夹下创建一个 `.yml` 文件，如 `cc.yml`，内容如下：
-
-```yml
-name: CordCloud
-
-on:
-  schedule:
-    - cron: "0 0 * * *"
-  workflow_dispatch:
-
-jobs:
-  checkin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: yanglbme/cordcloud-action@main
-        with:
-          email: ${{ secrets.CC_EMAIL }}
-          passwd: ${{ secrets.CC_PASSWD }}
+```
+{"ret":0,"msg":"CSRF Token 验证失败, 请尝试刷新页面或更换浏览器"}
 ```
 
-如果你设置了两步验证，需要将两步验证的密钥传入，否则无法完成登录签到。示例如下：
+补上 csrf 但不带 cap_token，返回：
 
-```yml
-name: CordCloud
-
-on:
-  schedule:
-    - cron: "0 0 * * *"
-  workflow_dispatch:
-
-jobs:
-  checkin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: yanglbme/cordcloud-action@main
-        with:
-          email: ${{ secrets.CC_EMAIL }}
-          passwd: ${{ secrets.CC_PASSWD }}
-          secret: ${{ secrets.CC_SECRET }}
+```
+{"ret":0,"msg":"系统无法接受您的验证结果，请刷新页面后重试。"}
 ```
 
-注意：`cron` 是 UTC 时间，使用时请将北京时间转换为 UTC 进行配置。由于 GitHub Actions 的限制，如果将 `cron` 表达式设置为 `* * * * *`，则实际的执行频率为每 5 分钟执行一次。
+而且这个 Cap 验证带反自动化检测（实测）：
 
-```bash
-┌───────────── 分钟 (0 - 59)
-│ ┌───────────── 小时 (0 - 23)
-│ │ ┌───────────── 日 (1 - 31)
-│ │ │ ┌───────────── 月 (1 - 12 或 JAN-DEC)
-│ │ │ │ ┌───────────── 星期 (0 - 6 或 SUN-SAT)
-│ │ │ │ │
-│ │ │ │ │
-│ │ │ │ │
-* * * * *
+| 方式 | 结果 |
+| --- | --- |
+| requests | CSRF 失败 |
+| Playwright（headless） | `/redeem` 返回 403，`Instrumentation blocked (automated_browser)` |
+| Playwright（真有头 Edge） | 同样 403 |
+| Patchright + 真实 Chrome + **有头** | ✅ 通过，拿到 cap token，走到真正的账号校验 |
+
+所以：**必须用"像真人"的浏览器**，headless 一律被拦。GitHub Actions 上没有显示器，
+就用 `xvfb-run` 造一块虚拟屏幕，让 Chrome 以有头模式跑。
+
+## 文件
+
+- `checkin.py`：登录 + 签到
+- `.github/workflows/cordcloud.yml`：每天定时 + 手动触发
+
+之前那个 `yanglbme/cordcloud-action` 的 workflow（`.github/workflows/cordcloud.yml` 里
+只要 `uses: yanglbme/cordcloud-action@main`）直接覆盖或删掉即可。
+
+## 用法
+
+1. 把这两个文件放进你 fork 的仓库（覆盖同名文件）：
+   - `checkin.py`
+   - `.github/workflows/cordcloud.yml`
+
+2. Settings → Secrets and variables → Actions → New repository secret：
+
+   | Name | Value |
+   | --- | --- |
+   | `CC_EMAIL` | CordCloud 登录邮箱 |
+   | `CC_PASSWD` | CordCloud 登录密码 |
+
+   可选：在 **Variables** 里加 `CC_HOST`（例如 `cordc.net`），脚本就只用这个域名。
+
+3. Actions → 左边点 **CordCloud** → `Run workflow` 手动跑一次。
+
+4. 成功之后就不管了，每天 UTC 00:17（北京时间 08:17）自动跑。
+
+## 本地跑
+
+```powershell
+pip install patchright
+$env:CC_EMAIL="you@example.com"
+$env:CC_PASSWD="***"
+python checkin.py
 ```
 
-实际上，一般情况下，你只需要跟示例一样，将 `cron` 表达式设置为**每天定时运行一次**即可。如果担心 CordCloud 官网某次恰好发生故障而无法完成自动签到，可以将 `cron` 表达式设置为一天运行 2 次或者更多次。
+本地会真的弹出 Chrome 窗口（headless 会被拦），跑完自动关。
 
-### 2. 配置 secrets 参数
+## 排查
 
-在 GitHub 仓库的 `Settings -> Secrets` 路径下配置好 `CC_EMAIL` 与 `CC_PASSWD` ，不要直接在 `.yml` 文件中暴露个人帐号密码以及密钥等敏感信息。
+| 日志 | 含义 |
+| --- | --- |
+| `人机验证超时` | 被判定成自动化浏览器，或验证服务连不上；确认 `headless=False` 且 Linux 用了 `xvfb-run` |
+| `登录失败：邮箱或密码错误` | 账号密码不对 |
+| `登录结果：...验证...` | 站点启用了两步验证，需要在 `checkin.py` 里补 TOTP 步骤 |
+| `签到接口没有返回 JSON` | 页面结构变了，或被风控 |
 
-如果你设置了两步验证，注意还需要配置 `CC_SECRET` 参数。
+## 更省事的备选
 
-![](./images/add_secrets.png)
-
-### 3. 每日运行结果
-
-若 CordCloud Action 所需参数 `email`、`passwd` 等配置无误，CordCloud Action 将会根据触发条件（比如 `schedule`）自动运行，结果如下：
-
-![](./images/res.png)
-
-```bash
-Run yanglbme/cordcloud-action@main
-  with:
-    email: ***
-    passwd: ***
-    secret: ***
-    host: cordcloud.us,cordcloud.one,cordcloud.biz,c-cloud.xyz
-/usr/bin/docker run --name bedb45d362fa3d3b44c97b19a4a9aff834955_0c4091 --label 5bedb4 --workdir /github/workspace --rm -e "INPUT_EMAIL" -e "INPUT_PASSWD" -e "INPUT_SECRET" -e "INPUT_HOST" -e "HOME" -e "GITHUB_JOB" -e "GITHUB_REF" -e "GITHUB_SHA" -e "GITHUB_REPOSITORY" -e "GITHUB_REPOSITORY_OWNER" -e "GITHUB_REPOSITORY_OWNER_ID" -e "GITHUB_RUN_ID" -e "GITHUB_RUN_NUMBER" -e "GITHUB_RETENTION_DAYS" -e "GITHUB_RUN_ATTEMPT" -e "GITHUB_REPOSITORY_ID" -e "GITHUB_ACTOR_ID" -e "GITHUB_ACTOR" -e "GITHUB_TRIGGERING_ACTOR" -e "GITHUB_WORKFLOW" -e "GITHUB_HEAD_REF" -e "GITHUB_BASE_REF" -e "GITHUB_EVENT_NAME" -e "GITHUB_SERVER_URL" -e "GITHUB_API_URL" -e "GITHUB_GRAPHQL_URL" -e "GITHUB_REF_NAME" -e "GITHUB_REF_PROTECTED" -e "GITHUB_REF_TYPE" -e "GITHUB_WORKFLOW_REF" -e "GITHUB_WORKFLOW_SHA" -e "GITHUB_WORKSPACE" -e "GITHUB_ACTION" -e "GITHUB_EVENT_PATH" -e "GITHUB_ACTION_REPOSITORY" -e "GITHUB_ACTION_REF" -e "GITHUB_PATH" -e "GITHUB_ENV" -e "GITHUB_STEP_SUMMARY" -e "GITHUB_STATE" -e "GITHUB_OUTPUT" -e "RUNNER_OS" -e "RUNNER_ARCH" -e "RUNNER_NAME" -e "RUNNER_ENVIRONMENT" -e "RUNNER_TOOL_CACHE" -e "RUNNER_TEMP" -e "RUNNER_WORKSPACE" -e "ACTIONS_RUNTIME_URL" -e "ACTIONS_RUNTIME_TOKEN" -e "ACTIONS_CACHE_URL" -e GITHUB_ACTIONS=true -e CI=true -v "/var/run/docker.sock":"/var/run/docker.sock" -v "/home/runner/work/_temp/_github_home":"/github/home" -v "/home/runner/work/_temp/_github_workflow":"/github/workflow" -v "/home/runner/work/_temp/_runner_file_commands":"/github/file_commands" -v "/home/runner/work/reading/reading":"/github/workspace" 5bedb4:5d362fa3d3b44c97b19a4a9aff834955
-[2023-08-10 10:20:33] 欢迎使用 CordCloud Action ❤
-
-📕 入门指南: https://github.com/marketplace/actions/cordcloud-action
-📣 由 Yang Libin 维护: https://github.com/yanglbme
-
-[2023-08-10 10:20:33] 当前尝试 host：cordcloud.us
-[2023-08-10 10:20:33] 尝试帐号登录，结果：登录成功
-[2023-08-10 10:20:33] 尝试帐号签到，结果：您似乎已经签到过了...
-[2023-08-10 10:20:34] 帐号流量使用情况：今日已用 121.22MB, 过去已用 162.02GB, 剩余流量 688.62GB
-[2023-08-10 10:20:34] CordCloud Action 成功结束运行！
-```
+`ANIIAN91/cordcloud-checkin` 用的是同一套思路（Patchright + Chrome + Xvfb），
+Fork 后填 Secrets 即可，作者贴过一次成功的云端运行记录。站点改版后如果本仓库失效，
+可以先去看那个仓库有没有更新。
