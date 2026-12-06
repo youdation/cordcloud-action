@@ -1,0 +1,17 @@
+name: CordCloud
+
+on:
+  schedule:
+    - cron: "0 0 * * *"   # 每天 UTC 0点（北京时间早上8点）
+  workflow_dispatch:      # 允许手动触发
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: yanglbme/cordcloud-action@main
+        with:
+          email: ${{ secrets.CC_EMAIL }}
+          passwd: ${{ secrets.CC_PASSWD }}
+          # 如果你开了两步验证，再取消下面这行的注释
+          # secret: ${{ secrets.CC_SECRET }}
