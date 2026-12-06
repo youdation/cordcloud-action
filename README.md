@@ -42,6 +42,23 @@ CordCloud 的登录接口现在要求：
 之前那个 `yanglbme/cordcloud-action` 的 workflow（`.github/workflows/cordcloud.yml` 里
 只要 `uses: yanglbme/cordcloud-action@main`）直接覆盖或删掉即可。
 
+## 关键前提：关掉「新设备登录验证」
+
+实测这个账号登录时返回：
+
+```
+{"ret":2,"need_device_2fa":true,"methods":{"email":true},"msg":"检测到陌生设备，需要进行二步验证"}
+```
+
+也就是账号开的是**邮箱验证码**的新设备验证（不是验证器 TOTP）。
+GitHub Actions 每次都是全新设备 + 新 IP，等于每天都要一次邮箱验证码，自动化没法跑。
+
+**所以先去站内关掉它**：登录 CordCloud → 用户中心 → 设置 / 安全设置 →
+关闭「新设备登录验证 / 登录保护」这类选项。关掉后登录直接返回 `ret:1`，脚本就能正常签到。
+
+脚本里保留了 `ret=2` 的分支：如果以后又打开，日志会打印 `需要设备二次验证，可用方式：['email']`
+并明确失败，不会静默跳过。
+
 ## 用法
 
 1. 把这两个文件放进你 fork 的仓库（覆盖同名文件）：
@@ -55,7 +72,8 @@ CordCloud 的登录接口现在要求：
    | `CC_EMAIL` | CordCloud 登录邮箱 |
    | `CC_PASSWD` | CordCloud 登录密码 |
 
-   可选：在 **Variables** 里加 `CC_HOST`（例如 `cordc.net`），脚本就只用这个域名。
+   可选：在 **Variables** 里加 `CC_HOST`（例如 `cordc.net`），脚本就只用这个域名；
+   如果以后用验证器 TOTP，再加 `CC_SECRET`。
 
 3. Actions → 左边点 **CordCloud** → `Run workflow` 手动跑一次。
 
@@ -64,7 +82,7 @@ CordCloud 的登录接口现在要求：
 ## 本地跑
 
 ```powershell
-pip install patchright
+pip install patchright pyotp
 $env:CC_EMAIL="you@example.com"
 $env:CC_PASSWD="***"
 python checkin.py
@@ -78,7 +96,7 @@ python checkin.py
 | --- | --- |
 | `人机验证超时` | 被判定成自动化浏览器，或验证服务连不上；确认 `headless=False` 且 Linux 用了 `xvfb-run` |
 | `登录失败：邮箱或密码错误` | 账号密码不对 |
-| `登录结果：...验证...` | 站点启用了两步验证，需要在 `checkin.py` 里补 TOTP 步骤 |
+| `需要设备二次验证，可用方式：['email']` | 站内「新设备登录验证」还开着，按上面那节关掉 |
 | `签到接口没有返回 JSON` | 页面结构变了，或被风控 |
 
 ## 更省事的备选
