@@ -25,6 +25,7 @@ from patchright.sync_api import sync_playwright
 HOSTS = ["cordc.net", "cordcloud.us", "cordcloud.one", "cordcloud.biz"]
 EMAIL = os.environ.get("CC_EMAIL", "").strip()
 PASSWD = os.environ.get("CC_PASSWD", "").strip()
+SECRET = os.environ.get("CC_SECRET", "").strip().replace(" ", "")
 HOST_ENV = (os.environ.get("CC_HOST") or "").strip().strip("/")
 
 
@@ -78,6 +79,56 @@ def login(page, host: str) -> dict:
         raise RuntimeError(f"登录接口没有返回 JSON（HTTP {resp.status}）")
 
 
+def device_2fa(page, host: str, result: dict) -> dict:
+    """登录返回 ret=2 时，用验证器 TOTP 过设备二次验证。"""
+    methods = result.get("methods") or {}
+    supported = [k for k, v in methods.items() if v]
+    log(f"需要设备二次验证，可用方式：{supported or '未知'}")
+    if not SECRET:
+        hint = "CC_SECRET（验证器 TOTP 密钥）"
+        raise RuntimeError(f"账号开启了二次验证，需要设置 {hint}")
+    if methods and not methods.get("ga"):
+        raise RuntimeError("账号没有开启验证器(ga)二次验证，只能用邮箱验证码，无法无人值守")
+
+    import pyotp
+
+    token = str(result.get("token") or "").strip()
+    url = str(result.get("redirect") or "").strip() or f"/auth/login/2fa?token={token}"
+    if not url.startswith("http"):
+        url = f"https://{host}{url}"
+
+    page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+    if "验证会话已过期或无效" in page.content():
+        raise RuntimeError("二次验证会话已过期")
+
+    body = page.evaluate(
+        """async ({code}) => {
+            const data = new URLSearchParams();
+            document.querySelectorAll('input[name]').forEach(i => data.set(i.name, i.value));
+            data.set('code', code);
+            data.set('method', 'ga');
+            data.set('trust_device', '1');
+            const r = await fetch('/auth/login/2fa/verify', {
+                method: 'POST',
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+                },
+                body: data.toString(),
+                credentials: 'same-origin'
+            });
+            return await r.text();
+        }""",
+        {"code": pyotp.TOTP(SECRET).now()},
+    )
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"二次验证接口没有返回 JSON：{body[:200]}")
+    log(f"二次验证结果：{data.get('msg')}")
+    return data
+
+
 def checkin(page, host: str) -> None:
     page.goto(f"https://{host}/user", wait_until="domcontentloaded", timeout=90_000)
     if "/auth/login" in page.url:
@@ -125,7 +176,11 @@ def run(host: str) -> bool:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             data = login(page, host)
             log(f"登录结果：{data.get('msg')}")
-            if data.get("ret") != 1:
+            if data.get("ret") == 2 and data.get("need_device_2fa"):
+                data = device_2fa(page, host, data)
+                if data.get("ret") != 1:
+                    return False
+            elif data.get("ret") != 1:
                 return False
             checkin(page, host)
             return True
