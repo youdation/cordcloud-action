@@ -20,8 +20,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           today=$(date -u +%F)
-          count=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cordcloud.yml \
-            --status success --created ">=$today" --json databaseId --jq 'length')
+          count=0
+          if ! count=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cordcloud.yml \
+            --status success --created ">=$today" --json databaseId --jq 'length' 2>/dev/null); then
+            count=0
+          fi
+          count=${count:-0}
           if [ "$count" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "今天已有 $count 次成功运行，跳过"
