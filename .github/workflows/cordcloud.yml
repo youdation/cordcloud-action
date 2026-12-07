@@ -2,8 +2,11 @@ name: CordCloud
 
 on:
   schedule:
-    # 每天 UTC 00:17（北京时间 08:17）。避免整点，GitHub 定时任务常延迟几分钟到半小时。
+    # 主：每天 UTC 00:17（北京时间 08:17）
     - cron: "17 0 * * *"
+    # 备：UTC 03:47（北京时间 11:47）。GitHub 的定时任务偶尔会被延迟或直接丢弃，
+    # 兜底跑一次；如果当天已经签到成功，下面的 guard 会跳过。
+    - cron: "47 3 * * *"
   workflow_dispatch: # 手动触发，方便先测一次
 
 jobs:
@@ -11,19 +14,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Skip if already checked in today
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          today=$(date -u +%F)
+          count=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cordcloud.yml \
+            --status success --created ">=$today" --json databaseId --jq 'length')
+          if [ "$count" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "今天已有 $count 次成功运行，跳过"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install deps
+        if: steps.guard.outputs.skip != 'true'
         run: |
           python -m pip install --no-cache-dir patchright pyotp requests
           command -v google-chrome || echo "WARN: google-chrome not found"
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
 
       - name: Check in
+        if: steps.guard.outputs.skip != 'true'
         env:
           CC_EMAIL: ${{ secrets.CC_EMAIL }}
           CC_PASSWD: ${{ secrets.CC_PASSWD }}
