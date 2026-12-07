@@ -45,6 +45,10 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+class FatalError(RuntimeError):
+    """换域名也没用的错误（密码错、账号被锁、收不到验证码），直接停止。"""
+
+
 def wait_ready(page, timeout: float = 120) -> dict:
     """等 cap-widget 自己算完 PoW，同时拿 csrf / 指纹。"""
     deadline = time.time() + timeout
@@ -85,8 +89,8 @@ def login(page, host: str) -> dict:
         raise RuntimeError(f"登录接口没有返回 JSON（HTTP {resp.status}）")
 
 
-def fetch_email_code(timeout: int = 240, max_age_seconds: int = 600) -> str:
-    """从邮箱里捞 CordCloud 的 6 位验证码。"""
+def fetch_email_code(timeout: int = 240, max_age_seconds: int = 900) -> str:
+    """从邮箱里捞 CordCloud 的 6 位验证码（扫全部文件夹，含垃圾箱）。"""
     import email
     import imaplib
     from email.header import decode_header
@@ -96,7 +100,7 @@ def fetch_email_code(timeout: int = 240, max_age_seconds: int = 600) -> str:
     user = os.environ.get("CC_IMAP_USER", "").strip()
     password = os.environ.get("CC_IMAP_AUTH", "").strip()
     if not user or not password:
-        raise RuntimeError("需要 CC_IMAP_USER / CC_IMAP_AUTH 才能自动读取邮箱验证码")
+        raise FatalError("需要 CC_IMAP_USER / CC_IMAP_AUTH 才能自动读取邮箱验证码")
 
     def decode(value) -> str:
         if not value:
@@ -110,58 +114,127 @@ def fetch_email_code(timeout: int = 240, max_age_seconds: int = 600) -> str:
                 out.append(text)
         return "".join(out)
 
+    def folder_names(box) -> list:
+        names = ["INBOX"]
+        try:
+            _, raw_list = box.list()
+        except Exception as e:  # noqa: BLE001
+            log(f"列出邮箱文件夹失败：{e}")
+            return names
+        for raw in raw_list or []:
+            if not raw:
+                continue
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+            m = re.search(r'"[^"]*"\s+"([^"]*)"\s*$', line) or re.search(r"\s(\S+)\s*$", line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    def select(box, name: str):
+        target = f'"{name}"' if " " in name else name
+        return box.select(target, readonly=True)
+
     deadline = time.time() + timeout
     seen = set()
+    folders = None
+    box = None
+    last_report = 0.0
+    saw_cordcloud = False
     while time.time() < deadline:
         try:
-            box = imaplib.IMAP4_SSL(host, 993, timeout=30)
-            box.login(user, password)
-            try:
-                box.xatom("ID", '("name" "cc-checkin" "version" "1.0")')
-            except Exception:  # noqa: BLE001
-                pass
-            box.select("INBOX", readonly=True)
-            _, data = box.search(None, "ALL")
-            ids = data[0].split()[-20:]
-            for num in reversed(ids):
-                if num in seen:
+            if box is None:
+                box = imaplib.IMAP4_SSL(host, 993, timeout=30)
+                box.login(user, password)
+                try:
+                    box.xatom("ID", '("name" "cc-checkin" "version" "1.0")')
+                except Exception:  # noqa: BLE001
+                    pass
+                if folders is None:
+                    folders = folder_names(box)
+                    log(f"邮箱文件夹：{folders}")
+
+            for folder in folders:
+                try:
+                    typ, _ = select(box, folder)
+                    if typ != "OK":
+                        continue
+                    _, data = box.search(None, "ALL")
+                    ids = (data[0] or b"").split()[-20:]
+                except Exception as e:  # noqa: BLE001
+                    log(f"读取文件夹 {folder} 失败：{e}")
                     continue
-                seen.add(num)
-                _, msg_data = box.fetch(num, "(RFC822)")
-                if not msg_data or not isinstance(msg_data[0], tuple):
-                    continue
-                raw = msg_data[0][1]
-                mail = email.message_from_bytes(raw)
-                when = mail.get("Date")
-                if when:
+                for num in reversed(ids):
+                    key = (folder, num)
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     try:
-                        age = time.time() - parsedate_to_datetime(when).timestamp()
-                        if age > max_age_seconds:
+                        _, msg_data = box.fetch(num, "(RFC822)")
+                        if not msg_data or not isinstance(msg_data[0], tuple):
                             continue
-                    except Exception:  # noqa: BLE001
-                        pass
-                subject = decode(mail.get("Subject"))
-                sender = decode(mail.get("From"))
-                text = ""
-                for part in mail.walk():
-                    if part.get_content_type() in ("text/plain", "text/html"):
-                        payload = part.get_payload(decode=True) or b""
-                        charset = part.get_content_charset() or "utf-8"
-                        text += payload.decode(charset, "replace")
-                haystack = f"{subject}\n{sender}\n{text}"
-                if "cordcloud" not in haystack.lower() and "cordc" not in haystack.lower():
-                    continue
-                codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", text)
-                if not codes:
-                    continue
-                log(f"收到邮件：{subject[:40]} / {sender[:40]}")
-                box.logout()
-                return codes[0]
-            box.logout()
+                        raw = msg_data[0][1]
+                        mail = email.message_from_bytes(raw)
+                        when = mail.get("Date")
+                        subject = decode(mail.get("Subject"))
+                        sender = decode(mail.get("From"))
+                        text = ""
+                        for part in mail.walk():
+                            if part.get_content_type() in ("text/plain", "text/html"):
+                                payload = part.get_payload(decode=True) or b""
+                                charset = part.get_content_charset() or "utf-8"
+                                text += payload.decode(charset, "replace")
+                        haystack = f"{subject}\n{sender}\n{text}"
+                        low = haystack.lower()
+                        if "cordcloud" not in low and "cordc" not in low:
+                            continue
+                        saw_cordcloud = True
+                        if when:
+                            try:
+                                age = time.time() - parsedate_to_datetime(when).timestamp()
+                                if age > max_age_seconds:
+                                    log(
+                                        f"发现 CordCloud 邮件但已过期"
+                                        f"（{int(age / 60)} 分钟前）：{subject[:30]}"
+                                    )
+                                    continue
+                            except Exception:  # noqa: BLE001
+                                pass
+                        codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", f"{subject}\n{text}")
+                        if not codes:
+                            log(f"发现 CordCloud 邮件但没有 6 位验证码：{subject[:40]}")
+                            continue
+                        log(f"收到邮件：{subject[:40]} / {sender[:40]} / {folder}")
+                        try:
+                            box.logout()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return codes[0]
+                    except Exception as e:  # noqa: BLE001
+                        log(f"读取邮件失败：{e}")
+            box.noop()
         except Exception as e:  # noqa: BLE001
             log(f"IMAP 读取失败（稍后重试）：{e}")
+            if box is not None:
+                try:
+                    box.logout()
+                except Exception:  # noqa: BLE001
+                    pass
+                box = None
+        now = time.time()
+        if now - last_report >= 30:
+            last_report = now
+            log(
+                f"邮箱检查中：已扫描 {len(seen)} 封，"
+                f"{'发现' if saw_cordcloud else '暂未发现'} CordCloud 邮件"
+            )
         time.sleep(5)
-    raise RuntimeError("等邮件验证码超时")
+    raise FatalError(
+        f"等邮件验证码超时（{timeout}s）：邮箱里没有新的 CordCloud 验证码邮件，"
+        "检查垃圾箱 / QQ 邮箱收信记录 / IMAP 授权码"
+    )
 
 
 def device_2fa(page, host: str, result: dict) -> dict:
@@ -314,10 +387,6 @@ def cookie_checkin(host: str) -> bool:
             ctx.close()
 
 
-class FatalError(RuntimeError):
-    """换域名也没用的错误（密码错、账号被锁），直接停止，避免把账号锁死。"""
-
-
 def is_credential_error(msg: str) -> bool:
     return any(k in str(msg) for k in ("密码", "邮箱", "锁定", "次数过多"))
 
@@ -363,7 +432,7 @@ def main() -> int:
             if run(host):
                 return 0
         except FatalError as e:
-            log(f"停止：{e}（请检查 CC_EMAIL / CC_PASSWD，账号可能已临时锁定）")
+            log(f"停止：{e}")
             return 1
         except Exception as e:  # noqa: BLE001
             log(f"域名 {host} 失败：{e}")
