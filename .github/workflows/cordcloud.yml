@@ -13,6 +13,9 @@ jobs:
   checkin:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      actions: read   # guard 需要读今天的运行记录
+      contents: read
     steps:
       - name: Skip if already checked in today
         id: guard
