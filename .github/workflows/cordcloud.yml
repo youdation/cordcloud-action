@@ -18,6 +18,10 @@ jobs:
   checkin:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # 多个 cron 可能同时被 GitHub 补跑，串行化，避免同一时间登录好几次
+    concurrency:
+      group: cordcloud-checkin
+      cancel-in-progress: false
     permissions:
       actions: read   # guard 需要读今天的运行记录
       contents: read
