@@ -4,14 +4,14 @@ on:
   schedule:
     # 目标：北京时间 08:00。GitHub 的 cron 只支持 UTC，08:00 CST = 00:00 UTC。
     # GitHub 的定时任务经常延迟几十分钟甚至几小时，偶尔还会直接丢任务，
-    # 所以 8 点前后多排几个时段：哪次先签到成功，后面的 guard 会自动跳过。
+    # 所以从早上到晚上多排几个时段：早上优先，后面兜底；哪次先签到成功，后面的 guard 会跳过。
     - cron: "0 0 * * *"     # 北京 08:00
-    - cron: "15 0 * * *"    # 北京 08:15
     - cron: "30 0 * * *"    # 北京 08:30
-    - cron: "45 0 * * *"    # 北京 08:45
     - cron: "0 1 * * *"     # 北京 09:00
-    - cron: "47 3 * * *"    # 北京 11:47（晚一点再兜一次）
-    - cron: "0 6 * * *"     # 北京 14:00（下午兜底）
+    - cron: "47 3 * * *"    # 北京 11:47
+    - cron: "0 6 * * *"     # 北京 14:00
+    - cron: "0 10 * * *"    # 北京 18:00（傍晚兜底）
+    - cron: "0 14 * * *"    # 北京 22:00（当天最后兜底）
   workflow_dispatch: # 手动触发，方便先测一次
 
 jobs:
@@ -31,16 +31,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          today=$(date -u +%F)
+          # 站点按北京时间算“今天”，这里也按北京时间零点，避免延迟跨过 UTC 零点后误判
+          start=$(TZ=Asia/Shanghai date -d 'today 00:00' -u +%FT%TZ)
           count=0
           if ! count=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cordcloud.yml \
-            --status success --created ">=$today" --json databaseId --jq 'length' 2>/dev/null); then
+            --status success --created ">=$start" --json databaseId --jq 'length' 2>/dev/null); then
             count=0
           fi
           count=${count:-0}
           if [ "$count" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "今天已有 $count 次成功运行，跳过"
+            echo "北京时间今天已有 $count 次成功运行，跳过"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi

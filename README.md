@@ -51,7 +51,7 @@ CordCloud 现在登录要三样东西：
 1. Fork 本仓库（或直接用你已有的 fork），确保 Actions 已启用
 2. Settings → Secrets and variables → Actions 添加下表 4 个 Secrets
 3. Actions → 左侧 `CordCloud` → `Run workflow`，手动跑一次确认成功
-4. 之后每天 UTC 00:17（北京时间 08:17）自动执行
+4. 之后每天会自动尝试签到；GitHub 定时可能延迟，准点 08:00 见「方案 2」
 
 ## Secrets
 
@@ -73,29 +73,79 @@ Variables（可选）：`CC_HOST`，例如 `www.cordc.net`，脚本就只用这�
 
 ## 定时
 
-`.github/workflows/cordcloud.yml`：
+`.github/workflows/cordcloud.yml` 里排了 7 个时段，早上优先，后面兜底：
 
 ```yaml
 schedule:
-  - cron: "0 0 * * *"    # 北京 08:00（目标时间）
-  - cron: "15 0 * * *"   # 北京 08:15
+  - cron: "0 0 * * *"    # 北京 08:00（目标）
   - cron: "30 0 * * *"   # 北京 08:30
-  - cron: "45 0 * * *"   # 北京 08:45
   - cron: "0 1 * * *"    # 北京 09:00
   - cron: "47 3 * * *"   # 北京 11:47
   - cron: "0 6 * * *"    # 北京 14:00
+  - cron: "0 10 * * *"   # 北京 18:00
+  - cron: "0 14 * * *"   # 北京 22:00
 workflow_dispatch:        # 支持手动触发
 ```
 
 GitHub 的 `schedule` **只支持 UTC**，北京时间 08:00 对应 `0 0 * * *`。
 
-而且它是尽力而为的：高负载时会延迟几十分钟甚至几小时，偶尔直接丢任务
-（2026-12-07 就延迟了 8～10 小时）。所以 8 点前后排了多个时段做兜底：
+### 实测：GitHub 定时并不准时
 
-- 任意一次签到成功 → 当天后面的任务启动时发现已有成功记录，直接跳过，不会重复登录
-- 前面的任务被延迟/丢弃 → 后面的任务补上
+2026-12-08 ～ 12-10 的实际记录：
 
-这样正常情况下 8 点签到，最晚也能在当天下午补上。
+| 日期（北京） | GitHub 实际触发 | 结果 |
+| --- | --- | --- |
+| 12-08 | 00:00 的 cron 没有按时触发 | 09:14 手动补签，+34MB |
+| 12-09 | 7 个 cron 全部延迟 9～14 小时，最早 17:08 才跑 | 17:08 签到成功，+435MB，其余跳过 |
+| 12-10 | 到 18:18 一个 cron 都没触发 | 18:20 手动补签，+314MB |
+
+结论：多排时段只能保证**当天最终会签上**，保证不了 08:00。guard 现在按
+**北京时间**判断今天是否已经成功，晚到的任务会直接跳过，不会重复登录。
+
+> 如果 08:00 是硬要求，需要方案 2：用外部定时器准点调用 `workflow_dispatch`，
+> 见下一节。GitHub 自己的 `schedule` 做不到准点。
+
+## 方案 2：外部定时器（准点 08:00）
+
+GitHub 的 `schedule` 延迟不可控。要让每天 08:00（北京时间）准点触发，可以用
+[cron-job.org](https://cron-job.org) 这类外部定时服务，准点调用 GitHub 的
+`workflow_dispatch` API。工作流本身不用改。
+
+### 1. 创建只够用的 GitHub Token
+
+1. GitHub → Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → Generate new token
+2. Repository access 选 **Only select repositories**，只勾 `youdation/cordcloud-action`
+3. Permissions → Repository permissions → **Actions: Read and write**（其余不用给）
+4. 设置过期时间（例如 1 年），生成后复制 `github_pat_...`
+
+> 这个 Token 只能触发本仓库的 Actions，权限很小；泄露后到同一页面 Revoke 即可。
+> 不要把它写进仓库、Issue 或聊天记录。
+
+### 2. 在 cron-job.org 建一个任务
+
+1. 注册并登录，Create cronjob
+2. URL：
+   `https://api.github.com/repos/youdation/cordcloud-action/actions/workflows/cordcloud.yml/dispatches`
+3. Schedule：每天 **08:00**，时区选 **Asia/Shanghai**
+4. Request method：**POST**
+5. Headers：
+
+   ```
+   Accept: application/vnd.github+json
+   Authorization: Bearer github_pat_你的token
+   X-GitHub-Api-Version: 2022-11-28
+   Content-Type: application/json
+   ```
+
+6. Body：`{"ref":"main"}`
+7. 保存后点 **Test run**，预期返回 `204 No Content`；再到 Actions 页面确认出现一次
+   `workflow_dispatch` 运行
+
+这样每天 08:00 由 cron-job.org 直接触发，不再依赖 GitHub 的调度队列。原来的
+7 个 cron 保留作兜底：早上已经签过的话，guard 会让它们直接跳过。
+
+> 不想把 Token 放在第三方服务？可以用 Cloudflare Worker 的 Cron Trigger +
+> Secret，请求同一个 API，原理一样。
 
 每次运行站点会发一封「登录验证码」邮件，一天一封。嫌烦就把账号改成验证器 TOTP
 并配置 `CC_SECRET`，脚本会走 TOTP 不再发邮件。
@@ -168,6 +218,8 @@ python checkin.py
 - QQ 邮箱里可能设置了自动归档规则，把 CordCloud 的验证码邮件移到自定义文件夹
   （实测归档到了 `其他文件夹/cordCloud`），所以收码逻辑必须扫全部文件夹，只扫 INBOX 会一直超时
 - 等验证码超时也是换域名解决不了的，脚本会直接停止，不再把 5 个域名挨个试一遍
+- GitHub 的 `schedule` 实测延迟 9～14 小时，还会整批丢失（12-10 到傍晚一个都没跑）；
+  它只适合做兜底，准点必须用外部定时器调 `workflow_dispatch`（方案 2）
 
 ## 参考
 
