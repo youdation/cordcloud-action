@@ -13,6 +13,11 @@ on:
     - cron: "0 10 * * *"    # 北京 18:00（傍晚兜底）
     - cron: "0 14 * * *"    # 北京 22:00（当天最后兜底）
   workflow_dispatch: # 手动触发，方便先测一次
+    inputs:
+      force:
+        description: "跳过“今天已签到”检查，强制签到"
+        type: boolean
+        default: false
 
 jobs:
   checkin:
@@ -30,15 +35,25 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
-          # 站点按北京时间算“今天”，这里也按北京时间零点，避免延迟跨过 UTC 零点后误判
-          start=$(TZ=Asia/Shanghai date -d 'today 00:00' -u +%FT%TZ)
+          if [ "$FORCE" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "force=true，跳过 guard"
+            exit 0
+          fi
+          # 站点按北京时间算“今天”。注意不能写成 date -u -d 'today 00:00'：
+          # -u 会让 today 按 UTC 解析，算出来是 UTC 零点。先用 epoch 转换。
+          start=$(TZ=Asia/Shanghai date -d 'today 00:00' +%s)
+          start=$(date -u -d "@$start" +%FT%TZ)
+          echo "guard: start=$start"
           count=0
           if ! count=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cordcloud.yml \
             --status success --created ">=$start" --json databaseId --jq 'length' 2>/dev/null); then
             count=0
           fi
           count=${count:-0}
+          echo "guard: count=$count"
           if [ "$count" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "北京时间今天已有 $count 次成功运行，跳过"

@@ -99,8 +99,14 @@ GitHub 的 `schedule` **只支持 UTC**，北京时间 08:00 对应 `0 0 * * *`�
 | 12-09 | 7 个 cron 全部延迟 9～14 小时，最早 17:08 才跑 | 17:08 签到成功，+435MB，其余跳过 |
 | 12-10 | 到 18:18 一个 cron 都没触发 | 18:20 手动补签，+314MB |
 
-结论：多排时段只能保证**当天最终会签上**，保证不了 08:00。guard 现在按
+结论：多排时段只能保证**当天最终会签上**，保证不了 08:00。guard 按
 **北京时间**判断今天是否已经成功，晚到的任务会直接跳过，不会重复登录。
+
+需要手动补签时，用 `force` 跳过 guard（Actions 页面勾选 `force` 也一样）：
+
+```bash
+gh workflow run cordcloud.yml -f force=true
+```
 
 > 如果 08:00 是硬要求，需要方案 2：用外部定时器准点调用 `workflow_dispatch`，
 > 见下一节。GitHub 自己的 `schedule` 做不到准点。
@@ -220,6 +226,8 @@ python checkin.py
 - 等验证码超时也是换域名解决不了的，脚本会直接停止，不再把 5 个域名挨个试一遍
 - GitHub 的 `schedule` 实测延迟 9～14 小时，还会整批丢失（12-10 到傍晚一个都没跑）；
   它只适合做兜底，准点必须用外部定时器调 `workflow_dispatch`（方案 2）
+- 算北京时间零点不要写 `TZ=Asia/Shanghai date -u -d 'today 00:00'`：`-u` 会让
+  `today` 按 UTC 解析，结果变成 UTC 零点。要先用 `+%s` 取 epoch，再 `date -u -d @...` 转换
 
 ## 参考
 
